@@ -211,28 +211,37 @@ type U = {
 type S = {
   shift_evening_on: boolean; shift_evening_time: string; shift_before_on: boolean; shift_before_hours: number;
 };
+type Data = {
+  users: U[];
+  settings: (S & { user_id: string })[];
+  reminders: (ReminderRow & { user_id: string })[];
+  habits: (HabitRow & { user_id: string })[];
+  marks: { habit_id: string; user_id: string; log_date: string; status: string }[];
+  shifts: ShiftRow[];
+  sent: string[]; // "kind:ref_id" из sent_log за последние дни
+};
+type ShiftRow = {
+  id: string; user_id: string; shift_date: string; type_name: string; start_at: string; end_at: string;
+  comment: string | null; evening_sent_at: string | null; before_sent_at: string | null;
+};
 type Planned = {
   userId: string; chatId: number; text: string;
   claim: () => Promise<boolean>; release: () => Promise<void>;
 };
 
-async function planUser(u: U, s: S, nowMs: number, inShift: boolean): Promise<Planned[]> {
+function planUser(u: U, s: S, nowMs: number, data: Data, sent: Set<string>): Planned[] {
   const tz = u.timezone;
   const nowIso = new Date(nowMs).toISOString();
   const local = localParts(nowMs, tz);
   const planned: Planned[] = [];
+  const userShifts = data.shifts.filter((x) => x.user_id === u.id);
+  const inShift = userShifts.some((x) => Date.parse(x.start_at) <= nowMs && Date.parse(x.end_at) > nowMs);
 
   // ── напоминания: в тихие часы (и, если включено, во время смены) ждут, потом уходят
   const holdReminders = inQuiet(u.quiet_on, u.quiet_from, u.quiet_to, local.time) ||
     (u.quiet_strict_shifts && inShift);
   if (!holdReminders) {
-    const { data: rem, error } = await db.from("reminders")
-      .select("id, text, remind_at, advance_minutes, repeat, repeat_until, done_at, sent_at")
-      .eq("user_id", u.id)
-      .lte("remind_at", new Date(nowMs + 8 * DAY_MS).toISOString())
-      .or(`repeat.neq.none,and(done_at.is.null,sent_at.is.null,remind_at.gte.${new Date(nowMs - MAX_LATE_MS - 7 * DAY_MS).toISOString()})`);
-    if (error) throw new Error(error.message);
-    for (const r of (rem ?? []) as ReminderRow[]) {
+    for (const r of data.reminders.filter((x) => x.user_id === u.id)) {
       if (r.repeat !== "none" && r.repeat_until && r.repeat_until < local.date) continue;
       for (const o of dueOccurrences(r, tz, nowMs)) {
         const text = reminderMessage(r.text, o.date, localParts(o.eventMs, tz).time, o.eventMs, nowMs, local.date);
@@ -248,6 +257,7 @@ async function planUser(u: U, s: S, nowMs: number, inShift: boolean): Promise<Pl
           });
         } else {
           const ref = `${r.id}:${o.date}`;
+          if (sent.has(`reminder:${ref}`)) continue;
           planned.push({
             userId: u.id, chatId: u.tg_id, text,
             claim: async () => {
@@ -263,45 +273,33 @@ async function planUser(u: U, s: S, nowMs: number, inShift: boolean): Promise<Pl
 
   // ── привычки: тот же запрет в тихие часы, что и у напоминаний
   if (!holdReminders) {
-    const { data: habits, error: he } = await db.from("habits")
-      .select("id, name, kind, days, start_date, remind_time, shift_mode, evening_time")
-      .eq("user_id", u.id).is("archived_at", null).not("remind_time", "is", null);
-    if (he) throw new Error(he.message);
-    if (habits?.length) {
-      const [marks, todayShifts] = await Promise.all([
-        db.from("habit_logs").select("habit_id, status").eq("user_id", u.id).eq("log_date", local.date),
-        db.from("shifts").select("id").eq("user_id", u.id).eq("shift_date", local.date).limit(1),
-      ]);
-      if (marks.error) throw new Error(marks.error.message);
-      const markBy = new Map<string, string>();
-      for (const m of marks.data ?? []) if (markBy.get(m.habit_id) !== "slip") markBy.set(m.habit_id, m.status);
-      const hasShift = (todayShifts.data?.length ?? 0) > 0;
-      for (const h of habits as HabitRow[]) {
-        if (!habitDue(h, local.date, local.time, hasShift, markBy.get(h.id))) continue;
-        const ref = `${h.id}:${local.date}`;
-        planned.push({
-          userId: u.id, chatId: u.tg_id, text: habitMessage(h.name, h.kind),
-          claim: async () => {
-            const { error: e } = await db.from("sent_log").insert({ user_id: u.id, kind: "habit", ref_id: ref });
-            return !e;
-          },
-          release: async () => { await db.from("sent_log").delete().eq("kind", "habit").eq("ref_id", ref); },
-        });
-      }
+    const markBy = new Map<string, string>();
+    for (const m of data.marks) {
+      if (m.user_id !== u.id || m.log_date !== local.date) continue;
+      if (markBy.get(m.habit_id) !== "slip") markBy.set(m.habit_id, m.status);
+    }
+    const hasShift = userShifts.some((x) => x.shift_date === local.date);
+    for (const h of data.habits.filter((x) => x.user_id === u.id)) {
+      if (!habitDue(h, local.date, local.time, hasShift, markBy.get(h.id))) continue;
+      const ref = `${h.id}:${local.date}`;
+      if (sent.has(`habit:${ref}`)) continue;
+      planned.push({
+        userId: u.id, chatId: u.tg_id, text: habitMessage(h.name, h.kind),
+        claim: async () => {
+          const { error: e } = await db.from("sent_log").insert({ user_id: u.id, kind: "habit", ref_id: ref });
+          return !e;
+        },
+        release: async () => { await db.from("sent_log").delete().eq("kind", "habit").eq("ref_id", ref); },
+      });
     }
   }
 
   // ── сообщения о сменах: тихие часы их не задерживают (иначе ранняя смена останется без предупреждения)
   if (s.shift_evening_on || s.shift_before_on) {
-    const { data: shifts, error } = await db.from("shifts")
-      .select("id, shift_date, type_name, start_at, end_at, comment, evening_sent_at, before_sent_at")
-      .eq("user_id", u.id)
-      .gte("start_at", new Date(nowMs - MIN_MS).toISOString())
-      .lte("start_at", new Date(nowMs + 2 * DAY_MS).toISOString());
-    if (error) throw new Error(error.message);
     const tomorrow = addDays(local.date, 1);
-    for (const sh of shifts ?? []) {
+    for (const sh of userShifts) {
       const startMs = Date.parse(sh.start_at);
+      if (startMs < nowMs - MIN_MS || startMs > nowMs + 2 * DAY_MS) continue;
       const start = localParts(startMs, tz).time;
       const end = localParts(Date.parse(sh.end_at), tz).time;
       const mk = (col: "evening_sent_at" | "before_sent_at", text: string): Planned => ({
@@ -334,9 +332,15 @@ Deno.serve(async (req) => {
   const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers });
   if (req.method !== "POST") return reply({ error: "Только POST" }, 405);
 
+  // секрет проверяется внутри tick_data: данные и проверка доступа за один запрос
   const secret = req.headers.get("x-cron-secret") ?? "";
-  const { data: ok } = secret ? await db.rpc("tick_secret_ok", { p: secret }) : { data: false };
-  if (ok !== true) return reply({ error: "Нет доступа" }, 401);
+  if (!secret) return reply({ error: "Нет доступа" }, 401);
+  const { data, error: de } = await db.rpc("tick_data", { p_secret: secret });
+  if (de) {
+    await logError(`tick_data: ${de.message}`);
+    return reply({ error: "Внутренняя ошибка" }, 500);
+  }
+  if (!data) return reply({ error: "Нет доступа" }, 401);
 
   const body = await req.json().catch(() => ({}));
   const dry = body?.dry === true;
@@ -352,29 +356,21 @@ Deno.serve(async (req) => {
       errors.push(me?.ok ? `bot: @${me.result.username}` : "bot: токен не принят Telegram");
     }
 
-    const { data: users, error: ue } = await db.from("users")
-      .select("id, tg_id, timezone, quiet_on, quiet_from, quiet_to, quiet_strict_shifts, paused_until, bot_blocked")
-      .eq("bot_blocked", false);
-    if (ue) throw new Error(ue.message);
-    const { data: settings, error: se } = await db.from("user_settings")
-      .select("user_id, shift_evening_on, shift_evening_time, shift_before_on, shift_before_hours");
-    if (se) throw new Error(se.message);
-    const { data: active } = await db.from("shifts").select("user_id")
-      .lte("start_at", new Date(nowMs).toISOString()).gt("end_at", new Date(nowMs).toISOString());
-    const onShift = new Set((active ?? []).map((x) => x.user_id));
-    const byUser = new Map((settings ?? []).map((x) => [x.user_id, x as S & { user_id: string }]));
+    const { users, settings } = data as Data;
+    const byUser = new Map(settings.map((x) => [x.user_id, x]));
+    const alreadySent = new Set((data as Data).sent);
 
     let sent = 0, skipped = 0;
     const preview: string[] = [];
 
     outer:
-    for (const u of (users ?? []) as U[]) {
+    for (const u of users) {
       if (u.paused_until && Date.parse(u.paused_until) > nowMs) continue;
       const s = byUser.get(u.id);
       if (!s) continue;
       let planned: Planned[];
       try {
-        planned = await planUser(u, s, nowMs, onShift.has(u.id));
+        planned = planUser(u, s, nowMs, data as Data, alreadySent);
       } catch (e) {
         errors.push(`plan: ${String((e as Error)?.message ?? e)}`);
         continue;
