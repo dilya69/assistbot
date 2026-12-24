@@ -1,6 +1,6 @@
 /* Вкладка «Настройки».
    Своё у каждого из двоих: имя, значок и тема оформления.
-   Общее (данные принадлежат владельцу): напоминания о сменах, тихие часы, пауза, часовой пояс,
+   Общее (данные принадлежат владельцу): уведомления бота, тихие часы, пауза, часовой пояс,
    начало недели и обычные значения для цикла.
    Кнопок удаления данных здесь нет: старые записи чистит база по расписанию. */
 (function () {
@@ -165,19 +165,38 @@
     return card("Оформление", [chips]);
   }
 
-  function shiftCard(s) {
-    var kids = [
-      row("Вечером накануне", "Сообщение о завтрашней смене", toggle(s.shift_evening_on, function (v) { save({ shift_evening_on: v }); })),
-    ];
-    if (s.shift_evening_on) {
-      kids.push(row("Во сколько", null, timeInput(s.shift_evening_time, function (v) { save({ shift_evening_time: v }); })));
+  // переключатель вида уведомлений и, если включён, его время
+  function notice(kids, s, key, title, sub, timeKey) {
+    kids.push(row(title, sub, toggle(s[key], function (v) { var p = {}; p[key] = v; save(p); })));
+    if (s[key] && timeKey) {
+      kids.push(row("Во сколько", null, timeInput(s[timeKey], function (v) { var p = {}; p[timeKey] = v; save(p); })));
     }
-    kids.push(row("Перед сменой", "Напомнить заранее", toggle(s.shift_before_on, function (v) { save({ shift_before_on: v }); })));
+  }
+
+  function noticeCard(s) {
+    var kids = [];
+    notice(kids, s, "digest_on", "Утренняя сводка", "Смена, привычки и напоминания на день", "digest_time");
+    notice(kids, s, "reminders_on", "Напоминания", "В то время, которое указано в самом напоминании");
+    notice(kids, s, "habits_on", "Привычки", "Время задаётся в каждой привычке");
+    notice(kids, s, "habits_evening_on", "Неотмеченные привычки", "Вечером список того, что осталось", "habits_evening_time");
+    notice(kids, s, "shift_evening_on", "Смена завтра", "Сообщение накануне", "shift_evening_time");
+    notice(kids, s, "shift_before_on", "Перед сменой", "Придёт и в тихие часы, чтобы не проспать");
     if (s.shift_before_on) {
       kids.push(row("За сколько часов", null, select(nums(1, 12, function (n) { return "за " + n + " ч"; }), s.shift_before_hours,
         function (v) { save({ shift_before_hours: +v }); })));
     }
-    return card("Напоминания о сменах", kids);
+    notice(kids, s, "absence_on", "Отпуск и больничный", "Накануне начала и в последний день", "absence_time");
+    // настроек цикла нет в ответе, если вкладка закрыта владельцем
+    if (s.cycle_remind_on !== undefined) {
+      notice(kids, s, "cycle_remind_on", "Цикл", "Перед ожидаемой датой", "cycle_remind_time");
+      if (s.cycle_remind_on) {
+        kids.push(row("За сколько дней", null, select(nums(0, 7, function (n) { return n ? "за " + plDays(n) : "в тот же день"; }), s.cycle_remind_days,
+          function (v) { save({ cycle_remind_days: +v }); })));
+        kids.push(row("Без подробностей", "В сообщении не будет слова «месячные»",
+          toggle(s.cycle_neutral_text, function (v) { save({ cycle_neutral_text: v }); })));
+      }
+    }
+    return card("Уведомления в чат", kids);
   }
 
   function quietCard(u) {
@@ -263,7 +282,7 @@
     if (!me) return;
     var body = clear(App.$("settingsBody"));
     var wrap = el("div", { style: "display:flex;flex-direction:column;gap:14px" });
-    [profileHero(me), themeCard(me), shiftCard(me.settings), quietCard(me.user), generalCard(me.user), cycleCard(me), membersCard(me)]
+    [profileHero(me), themeCard(me), noticeCard(me.settings), quietCard(me.user), generalCard(me.user), cycleCard(me), membersCard(me)]
       .forEach(function (c) { if (c) wrap.appendChild(c); });
     // журнал бота нужен тому, кто помогает с настройкой, а не владельцу данных
     if (me.viewer.role === "admin" && !me.viewer.is_self) wrap.appendChild(adminCard());

@@ -2,7 +2,9 @@
 // Что делает:
 //   1) отправляет напоминания (на дату, с повтором и «за сколько напомнить»);
 //   2) за вечер до смены и за N часов до начала шлёт сообщения о смене;
-//   3) напоминает о привычках (с учётом режима в дни смен).
+//   3) напоминает о привычках (с учётом режима в дни смен);
+//   4) шлёт утреннюю сводку, вечерний список неотмеченных привычек,
+//      сообщения об отпуске/больничном и о цикле. Всё включается в «Настройках».
 // Вызов защищён секретом из Vault (заголовок x-cron-secret), см. миграцию 004.
 // Секрет BOT_TOKEN тот же, что у функции `api`.
 // Тест без отправки: POST {"dry": true} с тем же заголовком, вернёт, что было бы отправлено.
@@ -178,6 +180,70 @@ function habitDue(h: HabitRow, date: string, time: string, hasShift: boolean, ma
 function habitMessage(name: string, kind: string) {
   return kind === "avoid" ? `🛡 Не делать: ${name}` : `🌿 ${name}`;
 }
+// ── ежедневные сообщения по времени
+// Пора ли: от выбранного времени и не позже чем через 3 часа.
+function timeCame(at: string, time: string): boolean {
+  const diff = toMin(time) - toMin(at);
+  return diff >= 0 && diff <= HABIT_WINDOW_MIN;
+}
+
+const MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+const shortDate = (date: string) => { const [, m, d] = date.split("-"); return `${+d} ${MONTHS[+m - 1]}`; };
+const plDays = (n: number) => {
+  const a = n % 10, b = n % 100;
+  if (a === 1 && b !== 11) return `${n} день`;
+  if (a >= 2 && a <= 4 && (b < 12 || b > 14)) return `${n} дня`;
+  return `${n} дней`;
+};
+const absenceName = (kind: string) => (kind === "sick" ? "больничный" : "отпуск");
+
+type AbsenceRow = { kind: string; start_date: string; end_date: string };
+
+function absenceMessages(a: AbsenceRow, today: string): { key: string; text: string }[] {
+  const icon = a.kind === "sick" ? "🤒" : "🏖";
+  const out: { key: string; text: string }[] = [];
+  if (a.start_date === addDays(today, 1)) {
+    out.push({ key: `start:${a.kind}:${a.start_date}`, text: `${icon} Завтра начинается ${absenceName(a.kind)}, по ${shortDate(a.end_date)}` });
+  }
+  if (a.end_date === today) {
+    out.push({ key: `end:${a.kind}:${a.end_date}`, text: `${icon} Сегодня последний день: ${absenceName(a.kind)}` });
+  }
+  return out;
+}
+
+// Ожидаемое начало следующих месячных (как cyclePredict в `api`).
+function nextCycleStart(starts: string[], typicalLen: number): string | null {
+  const asc = [...starts].sort();
+  if (!asc.length) return null;
+  const lens: number[] = [];
+  for (let i = 1; i < asc.length; i++) {
+    const n = Math.round((dayMs(asc[i]) - dayMs(asc[i - 1])) / DAY_MS);
+    if (n >= 15 && n <= 60) lens.push(n);
+  }
+  const last6 = lens.slice(-6);
+  const len = last6.length ? Math.round(last6.reduce((s, x) => s + x, 0) / last6.length) : typicalLen;
+  return addDays(asc[asc.length - 1], len);
+}
+
+function cycleMessage(days: number, date: string, neutral: boolean) {
+  const when = days === 0 ? "сегодня" : days === 1 ? "завтра" : `через ${plDays(days)}`;
+  return neutral
+    ? `🌸 Отметка в календаре: ${when}, ${shortDate(date)}`
+    : `🌸 Месячные ожидаются ${when}, ${shortDate(date)}`;
+}
+
+function digestMessage(
+  today: string, doNames: string[], avoidNames: string[], shift: string | null,
+  absence: string | null, reminders: string[],
+): string | null {
+  const lines: string[] = [];
+  if (absence) lines.push(`🏖 Сегодня ${absence}`);
+  if (shift) lines.push(`💼 Смена: ${shift}`);
+  if (doNames.length) lines.push(`🌿 Привычки: ${doNames.join(", ")}`);
+  if (avoidNames.length) lines.push(`🛡 Не делать: ${avoidNames.join(", ")}`);
+  if (reminders.length) lines.push("🔔 Напоминания:\n" + reminders.map((x) => `• ${x}`).join("\n"));
+  return lines.length ? `☀️ Доброе утро! Сегодня ${shortDate(today)}\n\n${lines.join("\n")}` : null;
+}
 // END-PURE
 
 // ───────── Telegram ─────────
@@ -210,6 +276,10 @@ type U = {
 };
 type S = {
   shift_evening_on: boolean; shift_evening_time: string; shift_before_on: boolean; shift_before_hours: number;
+  digest_on: boolean; digest_time: string; reminders_on: boolean; habits_on: boolean;
+  habits_evening_on: boolean; habits_evening_time: string; absence_on: boolean; absence_time: string;
+  cycle_remind_on: boolean; cycle_remind_time: string; cycle_remind_days: number;
+  cycle_neutral_text: boolean; cycle_typical_length: number;
 };
 type Data = {
   users: U[];
@@ -218,6 +288,8 @@ type Data = {
   habits: (HabitRow & { user_id: string })[];
   marks: { habit_id: string; user_id: string; log_date: string; status: string }[];
   shifts: ShiftRow[];
+  absences: (AbsenceRow & { user_id: string })[];
+  cycles: { user_id: string; start_date: string }[];
   sent: string[]; // "kind:ref_id" из sent_log за последние дни
 };
 type ShiftRow = {
@@ -240,7 +312,7 @@ function planUser(u: U, s: S, nowMs: number, data: Data, sent: Set<string>): Pla
   // ── напоминания: в тихие часы (и, если включено, во время смены) ждут, потом уходят
   const holdReminders = inQuiet(u.quiet_on, u.quiet_from, u.quiet_to, local.time) ||
     (u.quiet_strict_shifts && inShift);
-  if (!holdReminders) {
+  if (!holdReminders && s.reminders_on) {
     for (const r of data.reminders.filter((x) => x.user_id === u.id)) {
       if (r.repeat !== "none" && r.repeat_until && r.repeat_until < local.date) continue;
       for (const o of dueOccurrences(r, tz, nowMs)) {
@@ -272,7 +344,7 @@ function planUser(u: U, s: S, nowMs: number, data: Data, sent: Set<string>): Pla
   }
 
   // ── привычки: тот же запрет в тихие часы, что и у напоминаний
-  if (!holdReminders) {
+  if (!holdReminders && s.habits_on) {
     const markBy = new Map<string, string>();
     for (const m of data.marks) {
       if (m.user_id !== u.id || m.log_date !== local.date) continue;
@@ -291,6 +363,69 @@ function planUser(u: U, s: S, nowMs: number, data: Data, sent: Set<string>): Pla
         },
         release: async () => { await db.from("sent_log").delete().eq("kind", "habit").eq("ref_id", ref); },
       });
+    }
+  }
+
+  // ── сводка, вечерние привычки, отпуск/больничный, цикл
+  if (!holdReminders) {
+    const today = local.date;
+    const once = (kind: string, ref: string, text: string) => {
+      if (sent.has(`${kind}:${ref}`)) return;
+      planned.push({
+        userId: u.id, chatId: u.tg_id, text,
+        claim: async () => {
+          const { error: e } = await db.from("sent_log").insert({ user_id: u.id, kind, ref_id: ref });
+          return !e;
+        },
+        release: async () => { await db.from("sent_log").delete().eq("kind", kind).eq("ref_id", ref); },
+      });
+    };
+    const shift = userShifts.find((x) => x.shift_date === today);
+    const marked = new Set(data.marks.filter((m) => m.user_id === u.id && m.log_date === today).map((m) => m.habit_id));
+    const todays = data.habits.filter((h) =>
+      h.user_id === u.id && today >= h.start_date && !marked.has(h.id) &&
+      (h.kind === "avoid" || h.days.includes(isoDow(today))));
+    const absences = data.absences.filter((a) => a.user_id === u.id);
+
+    if (s.digest_on && timeCame(s.digest_time, local.time)) {
+      const reminders = data.reminders
+        .filter((r) => r.user_id === u.id && !(r.repeat === "none" && r.done_at) &&
+          occurrenceDates(r, today, today, tz).length)
+        .map((r) => `${localParts(Date.parse(r.remind_at), tz).time} ${r.text}`)
+        .sort();
+      const absence = absences.find((a) => a.start_date <= today && a.end_date >= today);
+      const text = digestMessage(
+        today,
+        todays.filter((h) => h.kind === "do").map((h) => h.name),
+        todays.filter((h) => h.kind === "avoid").map((h) => h.name),
+        shift
+          ? `${shift.type_name}, ${localParts(Date.parse(shift.start_at), tz).time}–${localParts(Date.parse(shift.end_at), tz).time}`
+          : null,
+        absence ? absenceName(absence.kind) : null,
+        reminders,
+      );
+      if (text) once("digest", `${u.id}:${today}`, text);
+    }
+
+    if (s.habits_evening_on && timeCame(s.habits_evening_time, local.time)) {
+      const left = todays.filter((h) => h.kind === "do" && !(shift && h.shift_mode === "silent"));
+      if (left.length) {
+        once("habits_evening", `${u.id}:${today}`, `🌙 Ещё не отмечено сегодня:\n${left.map((h) => `• ${h.name}`).join("\n")}`);
+      }
+    }
+
+    if (s.absence_on && timeCame(s.absence_time, local.time)) {
+      for (const a of absences) {
+        for (const m of absenceMessages(a, today)) once("absence", `${u.id}:${m.key}`, m.text);
+      }
+    }
+
+    if (s.cycle_remind_on && timeCame(s.cycle_remind_time, local.time)) {
+      const starts = data.cycles.filter((c) => c.user_id === u.id).map((c) => c.start_date);
+      const next = nextCycleStart(starts, s.cycle_typical_length);
+      if (next && addDays(next, -s.cycle_remind_days) === today) {
+        once("cycle", `${u.id}:${next}`, cycleMessage(s.cycle_remind_days, next, s.cycle_neutral_text));
+      }
     }
   }
 

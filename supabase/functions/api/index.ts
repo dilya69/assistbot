@@ -419,10 +419,12 @@ const SETTINGS_FIELDS = [
   "shift_evening_on", "shift_evening_time", "shift_before_on", "shift_before_hours",
   "cycle_remind_days", "cycle_neutral_text", "cycle_typical_length", "cycle_typical_period",
   "cycle_lock", "cycle_share_partner",
+  "digest_on", "digest_time", "reminders_on", "habits_on", "habits_evening_on", "habits_evening_time",
+  "absence_on", "absence_time", "cycle_remind_on", "cycle_remind_time",
 ];
 const CYCLE_SETTINGS = [
   "cycle_remind_days", "cycle_neutral_text", "cycle_typical_length", "cycle_typical_period",
-  "cycle_lock", "cycle_share_partner",
+  "cycle_lock", "cycle_share_partner", "cycle_remind_on", "cycle_remind_time",
 ];
 const USER_FIELDS = ["timezone", "quiet_on", "quiet_from", "quiet_to", "quiet_strict_shifts", "week_start", "paused_until"];
 // личное: имя, значок и тема хранятся у того, кто открыл приложение
@@ -448,8 +450,11 @@ function cleanValues(v: Record<string, unknown>) {
     switch (k) {
       case "shift_evening_on": case "shift_before_on": case "quiet_on": case "quiet_strict_shifts":
       case "cycle_neutral_text": case "cycle_lock": case "cycle_share_partner":
+      case "digest_on": case "reminders_on": case "habits_on": case "habits_evening_on":
+      case "absence_on": case "cycle_remind_on":
         bool(k); break;
       case "shift_evening_time": case "quiet_from": case "quiet_to":
+      case "digest_time": case "habits_evening_time": case "absence_time": case "cycle_remind_time":
         time(k); break;
       case "shift_before_hours": int(k, 1, 12); break;
       case "cycle_remind_days": int(k, 0, 7); break;
